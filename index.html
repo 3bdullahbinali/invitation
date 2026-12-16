@@ -260,17 +260,18 @@ h1,h2,h3,p,fieldset{margin:0;padding:0}
 .send[aria-disabled="true"]{background:#fff;color:var(--ink-2);border:1px dashed var(--line);box-shadow:none;cursor:default}
 .after{margin-top:.9rem;text-align:center;font-size:.9rem;color:var(--ink-2);line-height:1.8}
 .after:empty{display:none}
+.send:disabled{opacity:.7;cursor:wait}
+.after[data-state="success"]{color:#3D6550}
+.after[data-state="error"]{color:#8B4F48}
 </style>
 <section class="block rsvp" aria-labelledby="rsvp-h" data-block>
   <h2 class="display" id="rsvp-h">تأكيــد الحضــور</h2>
   <p class="sub">يسعدنا أن تكونوا معنا</p>
-  <!-- where replies are kept (a Google Sheet). Fill ONE of these:
-       data-prefill: the Google Form "pre-fill" link made with the answers 1, 2, 3, 4 (name, attending, companions, note)
-       data-script:  the web-app address of a Google Apps Script that writes to the sheet -->
-  <form class="form" id="rsvp" data-prefill="" data-script="" novalidate>
+  <!-- RSVP is sent directly by POST; the private collector confirms successful storage. -->
+  <form class="form" id="rsvp" method="post" novalidate>
     <div class="field">
       <label for="f-name">الاسم الكريم</label>
-      <input id="f-name" name="name" type="text" autocomplete="name" placeholder="اسمك الكريم" aria-describedby="e-name">
+      <input id="f-name" name="name" type="text" maxlength="120" autocomplete="name" placeholder="اسمك الكريم" aria-describedby="e-name">
       <p class="err" id="e-name" role="alert"></p>
     </div>
     <fieldset class="field">
@@ -292,10 +293,19 @@ h1,h2,h3,p,fieldset{margin:0;padding:0}
     </div>
     <div class="field">
       <label for="f-note">كلمة للعروسين</label>
-      <textarea id="f-note" name="note" placeholder="اكتب كلمتك هنا"></textarea>
+      <textarea id="f-note" name="note" maxlength="2000" placeholder="اكتب كلمتك هنا" aria-describedby="e-note"></textarea>
+      <p class="err" id="e-note" role="alert"></p>
     </div>
-    <a class="btn send" id="send" role="button" aria-disabled="true">إرسال التأكيد</a>
+    <button class="btn send" id="send" type="submit" disabled>إرسال التأكيد</button>
     <p class="after" id="after" role="status"></p>
+  </form>
+  <iframe id="rsvp-frame" name="invitation-rsvp-response" title="استقبال تأكيد الحضور" hidden aria-hidden="true" tabindex="-1" style="display:none"></iframe>
+  <form id="rsvp-post" method="post" action="https://script.google.com/macros/s/AKfycbzUBsYokh8N0QPvnmRNJbhLmfhj0ku1UM3Q5M9c61obqjR0sqzvMmCx784Zf4QtkFfO/exec" target="invitation-rsvp-response" hidden aria-hidden="true" style="display:none">
+    <input type="hidden" name="name" value="">
+    <input type="hidden" name="go" value="">
+    <input type="hidden" name="plus" value="">
+    <input type="hidden" name="note" value="">
+    <input type="hidden" name="requestId" value="">
   </form>
 </section>
 </main>
@@ -594,52 +604,112 @@ h1,h2,h3,p,fieldset{margin:0;padding:0}
   }
   var timer = setInterval(tick, 1000); if(!isNaN(target)) tick();
 
-  /* ---------- the reply: it is handed to the hosts' Google Sheet ---------- */
+  /* ---------- RSVP: native POST; saved only after the matching server acknowledgement ---------- */
+  var rsvpEndpoint = "https://script.google.com/macros/s/AKfycbzUBsYokh8N0QPvnmRNJbhLmfhj0ku1UM3Q5M9c61obqjR0sqzvMmCx784Zf4QtkFfO/exec";
   var form = $('#rsvp'), send = $('#send'), nameEl = $('#f-name'), noteEl = $('#f-note'), plusEl = $('#plus'), plusField = $('#plus-field');
-  var minus = $('#minus'), more = $('#more'), eName = $('#e-name'), eGo = $('#e-go'), after = $('#after'), plus = 0, enc = encodeURIComponent;
-  var pre = (form.getAttribute('data-prefill') || '').trim(), script = (form.getAttribute('data-script') || '').trim(), base = '', E = {};
-  if(pre){                                            /* which question is which: the pre-fill link carries 1, 2, 3, 4 */
-    var qi = pre.indexOf('?'); base = qi < 0 ? pre : pre.slice(0, qi);
-    (qi < 0 ? '' : pre.slice(qi + 1)).split('&').forEach(function(kv){
-      var i = kv.indexOf('='); if(i < 0) return;
-      var k = kv.slice(0, i), v = '';
-      try{ v = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' ')).trim(); }catch(_){}
-      var slot = {'1': 'name', '2': 'go', '3': 'plus', '4': 'note'}[v];
-      if(k.indexOf('entry.') === 0 && slot) E[slot] = k;
-    });
-  }
-  var mode = script ? 'script' : (base && E.name && E.go ? 'form' : '');
-  if(mode){
-    send.removeAttribute('aria-disabled'); send.removeAttribute('role'); send.target = '_blank'; send.rel = 'noopener';
-  }
+  var minus = $('#minus'), more = $('#more'), eName = $('#e-name'), eGo = $('#e-go'), eNote = $('#e-note'), after = $('#after'), plus = 0;
+  var postForm = $('#rsvp-post'), pending = null, lastAttempt = null;
+  var formControls = [].slice.call(form.querySelectorAll('input, textarea, button'));
+  postForm.action = rsvpEndpoint;
+  postForm.method = 'post';
+  postForm.enctype = 'application/x-www-form-urlencoded';
+  postForm.target = 'invitation-rsvp-response';
+
   function going(){ var r = form.querySelector('input[name=go]:checked'); return r ? r.value : ''; }
-  function build(){
-    var go = going(), name = nameEl.value.trim(), note = noteEl.value.trim(), n = go === 'لا' ? 0 : plus, q;
-    if(mode === 'form'){
-      q = ['usp=pp_url', E.name + '=' + enc(name), E.go + '=' + enc(go)];
-      if(E.plus) q.push(E.plus + '=' + n);
-      if(E.note && note) q.push(E.note + '=' + enc(note));
-      send.href = base + '?' + q.join('&');
-    }else if(mode === 'script'){
-      send.href = script + (script.indexOf('?') < 0 ? '?' : '&') + 'name=' + enc(name) + '&go=' + enc(go) + '&plus=' + n + '&note=' + enc(note);
-    }
-    plusEl.textContent = plus; minus.disabled = plus <= 0; more.disabled = plus >= 10;
-    plusField.hidden = go === 'لا';
+  function payload(){
+    var go = going();
+    return {name: nameEl.value.trim(), go: go, plus: go === 'لا' ? 0 : plus, note: noteEl.value.trim()};
   }
-  minus.addEventListener('click', function(){ if(plus > 0){ plus--; build(); } });
-  more.addEventListener('click', function(){ if(plus < 10){ plus++; build(); } });
-  form.addEventListener('input', function(){ if(nameEl.value.trim()) eName.textContent = ''; if(going()) eGo.textContent = ''; build(); });
-  form.addEventListener('submit', function(e){ e.preventDefault(); if(mode) send.click(); });
-  send.addEventListener('click', function(e){
-    if(!mode){ e.preventDefault(); return; }
-    var ok = true;
-    if(!going()){ eGo.textContent = 'اختر: نعم أو لا'; ok = false; }
-    if(!nameEl.value.trim()){ eName.textContent = 'اكتب اسمك الكريم أولاً'; ok = false; nameEl.focus(); }
-    if(!ok){ e.preventDefault(); return; }
-    build();
-    after.textContent = mode === 'form' ? 'فُتح نموذج Google. اضغط «إرسال» هناك ليُحفظ ردّك' : 'فُتحت صفحة تؤكّد حفظ ردّك';
+  function signature(p){ return JSON.stringify([p.name, p.go, p.plus, p.note]); }
+  function showStatus(message, state){ after.textContent = message; after.setAttribute('data-state', state || ''); }
+  function updateControls(){
+    plusEl.textContent = plus;
+    plusField.hidden = going() === 'لا';
+    minus.disabled = !!pending || plus <= 0;
+    more.disabled = !!pending || plus >= 10;
+  }
+  function setBusy(busy){
+    form.setAttribute('aria-busy', busy ? 'true' : 'false');
+    formControls.forEach(function(control){ control.disabled = busy; });
+    send.textContent = busy ? 'جارٍ حفظ التأكيد…' : 'إرسال التأكيد';
+    updateControls();
+  }
+  function edited(){
+    if(pending) return;
+    if(nameEl.value.trim() && nameEl.value.trim().length <= 120) eName.textContent = '';
+    if(going() === 'نعم' || going() === 'لا') eGo.textContent = '';
+    if(noteEl.value.trim().length <= 2000) eNote.textContent = '';
+    showStatus('', '');
+    updateControls();
+  }
+  function validate(p){
+    eName.textContent = !p.name ? 'اكتب اسمك الكريم أولاً' : (p.name.length > 120 ? 'الاسم يجب ألا يزيد على 120 حرفًا' : '');
+    eGo.textContent = p.go !== 'نعم' && p.go !== 'لا' ? 'اختر: نعم أو لا' : '';
+    eNote.textContent = p.note.length > 2000 ? 'الكلمة يجب ألا تزيد على 2000 حرف' : '';
+    if(eName.textContent){ nameEl.focus(); return false; }
+    if(eGo.textContent) return false;
+    if(eNote.textContent){ noteEl.focus(); return false; }
+    if(!Number.isInteger(p.plus) || p.plus < 0 || p.plus > 10){ showStatus('اختر عدد المرافقين من 0 إلى 10.', 'error'); return false; }
+    return true;
+  }
+  function newRequestId(){
+    var crypto = window.crypto;
+    if(crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    if(!crypto || typeof crypto.getRandomValues !== 'function') throw new Error('Secure randomness unavailable');
+    var bytes = new Uint8Array(16), id = '';
+    crypto.getRandomValues(bytes);
+    for(var i = 0; i < bytes.length; i++) id += ('0' + bytes[i].toString(16)).slice(-2);
+    return id;
+  }
+  function trustedReplyOrigin(origin){
+    if(origin === 'https://script.google.com' || origin === 'https://script.googleusercontent.com') return true;
+    var url;
+    try{ url = new URL(origin); }catch(e){ return false; }
+    if(url.protocol !== 'https:' || url.port || url.username || url.password || url.pathname !== '/' || url.search || url.hash || url.origin !== origin) return false;
+    return /^[a-z0-9-]+-script\.googleusercontent\.com$/.test(url.hostname) || /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.script\.googleusercontent\.com$/.test(url.hostname);
+  }
+  function endAttempt(attempt, message, state){
+    if(pending !== attempt) return;
+    window.clearTimeout(attempt.timer);
+    pending = null;
+    setBusy(false);
+    showStatus(message, state);
+  }
+  function sendRequest(){
+    if(pending) return;
+    var p = payload();
+    if(!validate(p)) return;
+    var key = signature(p);
+    try{
+      if(!lastAttempt || lastAttempt.signature !== key) lastAttempt = {signature: key, requestId: newRequestId()};
+    }catch(e){ showStatus('تعذر تجهيز الإرسال. أعد تحميل الصفحة وحاول مرة أخرى.', 'error'); return; }
+    var attempt = {requestId: lastAttempt.requestId, timer: null};
+    pending = attempt;
+    ['name', 'go', 'plus', 'note'].forEach(function(field){ postForm.elements.namedItem(field).value = String(p[field]); });
+    postForm.elements.namedItem('requestId').value = attempt.requestId;
+    setBusy(true);
+    showStatus('جارٍ إرسال تأكيدك…', 'pending');
+    attempt.timer = window.setTimeout(function(){
+      endAttempt(attempt, 'لم نتأكد من حفظ ردك بعد. اضغط «إرسال التأكيد» للمحاولة مجددًا.', 'error');
+    }, 45000);
+    try{
+      /* Native POST occurs synchronously in the user's submit event; no personal data enters a URL. */
+      HTMLFormElement.prototype.submit.call(postForm);
+    }catch(e){ endAttempt(attempt, 'تعذر إرسال التأكيد. حاول مرة أخرى.', 'error'); }
+  }
+  window.addEventListener('message', function(event){
+    if(!pending || !trustedReplyOrigin(event.origin)) return;
+    var data = event.data;
+    if(!data || typeof data !== 'object' || Array.isArray(data) || data.type !== 'invitation-rsvp-result' || data.requestId !== pending.requestId || typeof data.ok !== 'boolean') return;
+    /* HtmlService replies from its nested sandbox, so event.source is not the outer iframe. */
+    var message = typeof data.message === 'string' ? data.message.trim().slice(0, 500) : '';
+    endAttempt(pending, message || (data.ok ? 'تم حفظ تأكيدك، وشكرًا لمشاركتنا فرحتنا 🤍' : 'لم يتم تأكيد الحفظ. حاول مرة أخرى.'), data.ok ? 'success' : 'error');
   });
-  build();
+  minus.addEventListener('click', function(){ if(!pending && plus > 0){ plus--; edited(); } });
+  more.addEventListener('click', function(){ if(!pending && plus < 10){ plus++; edited(); } });
+  form.addEventListener('input', edited);
+  form.addEventListener('submit', function(event){ event.preventDefault(); sendRequest(); });
+  setBusy(false);
 })();
 </script>
 </body>
